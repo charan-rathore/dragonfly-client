@@ -276,7 +276,8 @@ impl SchedulerClient {
         Ok(())
     }
 
-    /// Announces the host to the scheduler.
+    /// Announces the host to the schedulers when the dfdaemon starts, and fails
+    /// only if none of them accepts it.
     #[instrument(level = "debug", skip(self))]
     pub async fn init_announce_host(&self, request: AnnounceHostRequest) -> Result<()> {
         let mut join_set = JoinSet::new();
@@ -304,19 +305,29 @@ impl SchedulerClient {
             );
         }
 
+        // One accepting scheduler is enough to start, the others are announced
+        // to again at the next announce interval.
+        let mut announced = false;
+        let mut last_err = None;
         while let Some(message) = join_set
             .join_next()
             .await
             .transpose()
             .or_err(ErrorType::AsyncRuntimeError)?
         {
-            if let Err(err) = message {
-                error!("failed to init announce host: {}", err);
-                return Err(err);
+            match message {
+                Ok(()) => announced = true,
+                Err(err) => {
+                    error!("failed to init announce host: {}", err);
+                    last_err = Some(err);
+                }
             }
         }
 
-        Ok(())
+        match last_err {
+            Some(err) if !announced => Err(err),
+            _ => Ok(()),
+        }
     }
 
     /// Tells the scheduler that the host is deleting.
@@ -789,7 +800,77 @@ impl SchedulerClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dragonfly_client_util::shutdown::Shutdown;
     use dragonfly_hashring::DEFAULT_VNODES_PER_NODE;
+    use mocktail::prelude::*;
+    use tokio::sync::mpsc;
+    use tonic_health::pb::{health_check_response::ServingStatus, HealthCheckResponse};
+
+    /// Starts a healthy scheduler that accepts or rejects the announced hosts.
+    async fn mock_scheduler(accepts_host: bool) -> MockServer {
+        let mut mocks = MockSet::new();
+        mocks.mock(|when, then| {
+            when.path("/grpc.health.v1.Health/Check");
+            then.pb(HealthCheckResponse {
+                status: ServingStatus::Serving as i32,
+            });
+        });
+        mocks.mock(|when, then| {
+            when.path("/scheduler.v2.Scheduler/AnnounceHost");
+            if accepts_host {
+                then.pb(());
+            } else {
+                then.error(StatusCode::SERVICE_UNAVAILABLE, "scheduler is restarting");
+            }
+        });
+
+        let server = MockServer::new_grpc("scheduler.v2.Scheduler").with_mocks(mocks);
+        server.start().await.unwrap();
+        server
+    }
+
+    #[tokio::test]
+    async fn init_announce_host_needs_one_accepting_scheduler() {
+        let test_cases = vec![
+            (vec![true, true], true),
+            (vec![true, false], true),
+            (vec![false, true, false], true),
+            (vec![false, false], false),
+        ];
+
+        for (schedulers, expected) in test_cases {
+            let mut servers = Vec::new();
+            let mut dynconfig = "scheduler:\n  addrs:\n".to_string();
+            for accepts_host in &schedulers {
+                let server = mock_scheduler(*accepts_host).await;
+                dynconfig += &format!("    - 127.0.0.1:{}\n", server.port().unwrap());
+                servers.push(server);
+            }
+
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("dynconfig.yaml");
+            std::fs::write(&path, dynconfig).unwrap();
+
+            let config = Arc::new(Config::default());
+            let (shutdown_complete_tx, _shutdown_complete_rx) = mpsc::unbounded_channel();
+            let dynconfig =
+                Dynconfig::new(config.clone(), path, Shutdown::new(), shutdown_complete_tx)
+                    .await
+                    .unwrap();
+            let client = SchedulerClient::new(config, Arc::new(dynconfig))
+                .await
+                .unwrap();
+            assert_eq!(
+                client.available_scheduler_addrs().await.len(),
+                schedulers.len()
+            );
+
+            let result = client
+                .init_announce_host(AnnounceHostRequest::default())
+                .await;
+            assert_eq!(result.is_ok(), expected, "{schedulers:?}: {result:?}");
+        }
+    }
 
     #[test]
     fn available_schedulers_keys_hashring_by_hostname() {
